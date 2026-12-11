@@ -5,6 +5,7 @@ import {
   Moon,
   Plus,
   Settings,
+  ShieldAlert,
   Sun,
   Users,
   X,
@@ -28,6 +29,7 @@ interface SidebarProps {
   onSelectTab: (tab: DashboardTab) => void;
   onOpenNewWorkspace: () => void;
   onOpenNewBoard: () => void;
+  onOpenAdmin: () => void;
   onLogout: () => void;
 }
 
@@ -46,6 +48,7 @@ export function Sidebar({
   onSelectTab,
   onOpenNewWorkspace,
   onOpenNewBoard,
+  onOpenAdmin,
   onLogout,
 }: SidebarProps) {
   const isAdmin = activeWorkspace?.currentUserRole === "ADMIN";
@@ -177,6 +180,20 @@ export function Sidebar({
               <Settings className="h-4 w-4 shrink-0" />
               <span>Workspace Settings</span>
             </button>
+
+            {user.platformRole === "SUPER_ADMIN" && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenAdmin();
+                  onCloseMobile();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm font-medium text-blue-600 transition-colors hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-950/40"
+              >
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>Super Admin (/admin)</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

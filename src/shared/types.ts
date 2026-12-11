@@ -1,4 +1,6 @@
 export type Role = "ADMIN" | "EDITOR" | "VIEWER";
+export type PlatformRole = "SUPER_ADMIN" | "ADMIN" | "MEMBER";
+export type UserStatus = "ACTIVE" | "SUSPENDED";
 export type Priority = "LOW" | "MEDIUM" | "HIGH" | "URGENT";
 
 export type ActivityAction =
@@ -26,6 +28,9 @@ export interface PublicUser {
   email: string;
   image?: string | null;
   isDemo: boolean;
+  platformRole: PlatformRole;
+  status: UserStatus;
+  lastActiveAt: string;
 }
 
 export interface WorkspaceSummary {
@@ -144,3 +149,78 @@ export type RealtimeBoardEvent =
   | { type: "column:updated"; actorId: string; column: ColumnDTO; activity?: ActivityLogDTO }
   | { type: "column:deleted"; actorId: string; columnId: string; activity?: ActivityLogDTO }
   | { type: "presence:update"; boardId: string; members: PresenceMember[] };
+
+export type SecurityEventType =
+  | "ROLE_CHANGE"
+  | "USER_SUSPENDED"
+  | "USER_UNSUSPENDED"
+  | "USER_DELETED"
+  | "WORKSPACE_DELETED"
+  | "ADMIN_LOGIN"
+  | "SUPER_ADMIN_LOGIN"
+  | "DEMO_LOGIN"
+  | "SUPER_ADMIN_DEMO_LOGIN"
+  | "SYSTEM_CONFIG_UPDATED"
+  | "USER_REGISTERED";
+
+export type SecuritySeverity = "INFO" | "WARNING" | "CRITICAL";
+
+export interface SecurityAuditLogDTO {
+  id: string;
+  eventType: SecurityEventType;
+  severity: SecuritySeverity;
+  actorId: string;
+  actorEmail: string;
+  target: string;
+  details: string;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+}
+
+export interface SystemConfigDTO {
+  id: string;
+  enableNewSignups: boolean;
+  enableGuestDemo: boolean;
+  maintenanceMode: boolean;
+  updatedAt: string;
+  updatedByEmail: string | null;
+}
+
+export interface AdminUserDTO extends PublicUser {
+  workspaceCount: number;
+  createdAt: string;
+}
+
+export interface AdminWorkspaceDTO {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  ownerName: string;
+  ownerEmail: string;
+  memberCount: number;
+  boardCount: number;
+  taskCount: number;
+  createdAt: string;
+}
+
+export interface AdminWorkspaceInspectDTO {
+  workspace: AdminWorkspaceDTO;
+  boards: Array<{ id: string; title: string; taskCount: number }>;
+  members: WorkspaceMemberDTO[];
+  recentActivities: ActivityLogDTO[];
+}
+
+export interface AdminOverviewDTO {
+  totalUsers: number;
+  activeUsers: number;
+  suspendedUsers: number;
+  activeWorkspaces: number;
+  totalBoards: number;
+  totalTasks: number;
+  totalSecurityEvents: number;
+  systemConfig: SystemConfigDTO;
+  storageEngine: "mongodb" | "local-persistent";
+}
+

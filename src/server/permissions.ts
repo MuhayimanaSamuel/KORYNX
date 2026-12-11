@@ -10,6 +10,8 @@ const ROLE_WEIGHT: Record<Role, number> = {
   ADMIN: 3,
 };
 
+const lastActiveTouchCache = new Map<string, number>();
+
 export class ApiError extends Error {
   statusCode: number;
 
@@ -19,11 +21,34 @@ export class ApiError extends Error {
   }
 }
 
+export function extractClientMetadata(req: Request): { ipAddress: string; userAgent: string } {
+  const forwarded = req.headers["x-forwarded-for"];
+  const rawIp =
+    (Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0]) ||
+    req.ip ||
+    "127.0.0.1";
+  const ipAddress = rawIp.trim().replace(/^::ffff:/, "");
+
+  const ua = String(req.headers["user-agent"] || "Unknown Browser");
+  let browser = "Browser";
+  if (ua.includes("Edg/")) browser = "Edge";
+  else if (ua.includes("Chrome/")) browser = "Chrome";
+  else if (ua.includes("Firefox/")) browser = "Firefox";
+  else if (ua.includes("Safari/")) browser = "Safari";
+
+  let os = "Unknown OS";
+  if (ua.includes("Mac OS")) os = "macOS";
+  else if (ua.includes("Windows")) os = "Windows";
+  else if (ua.includes("Linux")) os = "Linux";
+  else if (ua.includes("iPhone") || ua.includes("Android")) os = "Mobile";
+
+  return { ipAddress, userAgent: `${browser} / ${os}` };
+}
+
 export function assertSameOriginOrHeader(req: Request): void {
   if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
     return;
   }
-  // Bearer header requests are immune to CSRF
   if (req.headers.authorization?.startsWith("Bearer ")) {
     return;
   }
@@ -54,7 +79,26 @@ export async function requireSession(req: Request) {
   if (!user) {
     throw new ApiError(401, "Session expired or invalid");
   }
+  if (user.status === "SUSPENDED") {
+    throw new ApiError(403, "This account has been suspended by a Super Admin");
+  }
+
+  const now = Date.now();
+  const lastTouch = lastActiveTouchCache.get(user.id) || 0;
+  if (now - lastTouch > 60000) {
+    lastActiveTouchCache.set(user.id, now);
+    void store.touchUserLastActive(user.id);
+  }
+
   return toPublicUser(user);
+}
+
+export async function requireSuperAdmin(req: Request) {
+  const user = await requireSession(req);
+  if (user.platformRole !== "SUPER_ADMIN") {
+    throw new ApiError(403, "Super Admin clearance required");
+  }
+  return user;
 }
 
 export async function requireWorkspaceRole(
@@ -63,6 +107,14 @@ export async function requireWorkspaceRole(
   minimumRole: Role = "VIEWER"
 ) {
   const user = await requireSession(req);
+
+  if (req.method !== "GET" && user.platformRole !== "SUPER_ADMIN") {
+    const config = await store.getSystemConfig();
+    if (config.maintenanceMode) {
+      throw new ApiError(503, "Platform is currently in Maintenance Mode (read-only)");
+    }
+  }
+
   const workspace = await store.findWorkspaceById(workspaceId);
   if (!workspace) {
     throw new ApiError(404, "Workspace not found");

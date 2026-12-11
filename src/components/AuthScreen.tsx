@@ -1,25 +1,39 @@
 import { useState } from "react";
-import { ArrowRight, Columns3, Loader2, ShieldCheck, Users } from "lucide-react";
-import type { PublicUser } from "../shared/types";
+import {
+  AlertTriangle,
+  Columns3,
+  Loader2,
+  ShieldCheck,
+  Users,
+} from "lucide-react";
+import type { PublicUser, SystemConfigDTO } from "../shared/types";
 import { api } from "../lib/api";
 
 interface AuthScreenProps {
   onAuthenticated: (user: PublicUser) => void;
   pendingInviteMessage?: string | null;
+  systemConfig: SystemConfigDTO | null;
 }
 
-export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreenProps) {
+export function AuthScreen({
+  onAuthenticated,
+  pendingInviteMessage,
+  systemConfig,
+}: AuthScreenProps) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState<"form" | "demo" | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const signupsDisabled = systemConfig ? !systemConfig.enableNewSignups : false;
+  const maintenanceMode = systemConfig?.maintenanceMode ?? false;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    setLoading("form");
+    setLoading(true);
 
     try {
       const user =
@@ -29,24 +43,24 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
       onAuthenticated(user);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed");
-      setLoading(null);
-    }
-  }
-
-  async function handleDemoLogin() {
-    setError(null);
-    setLoading("demo");
-    try {
-      const user = await api.auth.demoLogin();
-      onAuthenticated(user);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Unable to start demo session");
-      setLoading(null);
+      setLoading(false);
     }
   }
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {maintenanceMode && (
+        <div className="border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-200">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span>
+              System Maintenance Mode is active. Workspace edits are temporarily paused; Super Admin
+              access remains online.
+            </span>
+          </span>
+        </div>
+      )}
+
       <header className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-6 py-5">
         <span className="font-display text-lg font-bold tracking-tight whitespace-nowrap shrink-0">
           KORYNX
@@ -54,11 +68,12 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
         <div className="flex items-center gap-4">
           <button
             type="button"
+            disabled={mode === "login" && signupsDisabled}
             onClick={() => {
               setMode(mode === "login" ? "register" : "login");
               setError(null);
             }}
-            className="text-sm font-medium text-slate-600 transition-colors hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
+            className="text-sm font-medium text-slate-600 transition-colors hover:text-slate-900 disabled:opacity-40 dark:text-slate-400 dark:hover:text-slate-100 whitespace-nowrap shrink-0"
           >
             {mode === "login" ? "Create account" : "Sign in"}
           </button>
@@ -73,7 +88,7 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
             </h1>
             <p className="max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-400">
               Organize multi-tenant workspaces, drag and drop Kanban cards with instant optimistic
-              updates, and collaborate with live presence and audit trails.
+              updates, and govern the platform with live CISO audit controls.
             </p>
           </div>
 
@@ -99,10 +114,10 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
             <div className="space-y-1.5">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                 <ShieldCheck className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                <span>Workspace RBAC</span>
+                <span>Workspace & CISO RBAC</span>
               </div>
               <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Enforce Admin, Editor, and Viewer permissions across APIs and real-time rooms.
+                Enforce workspace roles and govern users, audit logs, and system switches cleanly.
               </p>
             </div>
           </div>
@@ -118,109 +133,97 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
 
             <div className="mb-6 space-y-1">
               <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-white">
-                {mode === "login" ? "Sign in to your workspace" : "Create your KORYNX account"}
+                {mode === "login" ? "Sign in to KORYNX" : "Create your KORYNX account"}
               </h2>
               <p className="text-sm text-slate-500 dark:text-slate-400">
                 {mode === "login"
-                  ? "Jump straight into the interactive sandbox or sign in with your email."
+                  ? "Enter your account credentials to continue."
                   : "Register to create workspaces or join a team via invite link."}
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleDemoLogin}
-              disabled={loading !== null}
-              className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60 whitespace-nowrap"
-            >
-              {loading === "demo" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <ArrowRight className="h-4 w-4" />
-              )}
-              <span>1-Click Guest Demo Login</span>
-            </button>
+            {mode === "register" && signupsDisabled ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
+                New user registrations are currently paused by an administrator.
+              </div>
+            ) : (
+              <form onSubmit={handleSubmit} className="space-y-4">
+                {error && (
+                  <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                    {error}
+                  </div>
+                )}
 
-            <div className="my-5 flex items-center gap-3 text-xs text-slate-400">
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-              <span>or use credentials</span>
-              <div className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
-            </div>
+                {mode === "register" && (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="auth-name"
+                      className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                    >
+                      Full name
+                    </label>
+                    <input
+                      id="auth-name"
+                      type="text"
+                      required
+                      minLength={2}
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder="Your full name"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                )}
 
-            <form onSubmit={handleSubmit} className="space-y-4">
-              {error && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
-                  {error}
-                </div>
-              )}
-
-              {mode === "register" && (
                 <div className="space-y-1.5">
                   <label
-                    htmlFor="auth-name"
+                    htmlFor="auth-email"
                     className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    Full name
+                    {mode === "login" ? "Email or username" : "Work email"}
                   </label>
                   <input
-                    id="auth-name"
-                    type="text"
+                    id="auth-email"
+                    type={mode === "login" ? "text" : "email"}
                     required
-                    minLength={2}
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="Samuel Muhayimana"
+                    autoComplete="username"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="you@company.com"
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
-              )}
 
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="auth-email"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="auth-password"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Password
+                  </label>
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    autoComplete={mode === "login" ? "current-password" : "new-password"}
+                    minLength={mode === "register" ? 8 : 1}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={mode === "register" ? "Minimum 8 characters" : "Enter your password"}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-60"
                 >
-                  Work email
-                </label>
-                <input
-                  id="auth-email"
-                  type="email"
-                  required
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  placeholder="you@company.com"
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="auth-password"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                >
-                  Password
-                </label>
-                <input
-                  id="auth-password"
-                  type="password"
-                  required
-                  minLength={mode === "register" ? 8 : 1}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === "register" ? "Minimum 8 characters" : "Enter password"}
-                  className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-              </div>
-
-              <button
-                type="submit"
-                disabled={loading !== null}
-                className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-900 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-slate-800 disabled:opacity-60 dark:border-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
-              >
-                {loading === "form" && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>{mode === "login" ? "Sign in" : "Create account"}</span>
-              </button>
-            </form>
+                  {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+                  <span>{mode === "login" ? "Sign in" : "Create account"}</span>
+                </button>
+              </form>
+            )}
 
             <div className="mt-5 text-center text-xs text-slate-500 dark:text-slate-400">
               {mode === "login" ? (
@@ -228,11 +231,12 @@ export function AuthScreen({ onAuthenticated, pendingInviteMessage }: AuthScreen
                   Need a separate team account?{" "}
                   <button
                     type="button"
+                    disabled={signupsDisabled}
                     onClick={() => {
                       setMode("register");
                       setError(null);
                     }}
-                    className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                    className="font-medium text-blue-600 hover:underline disabled:opacity-40 dark:text-blue-400"
                   >
                     Register here
                   </button>

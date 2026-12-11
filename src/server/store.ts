@@ -1,15 +1,24 @@
 import fs from "fs/promises";
 import path from "path";
 import crypto from "crypto";
+import bcrypt from "bcryptjs";
 import { MongoClient, type Db, type Collection } from "mongodb";
 import type {
   ActivityAction,
   ActivityLogDTO,
+  AdminOverviewDTO,
+  AdminUserDTO,
+  AdminWorkspaceDTO,
+  AdminWorkspaceInspectDTO,
   ColumnDTO,
+  PlatformRole,
   Priority,
   PublicUser,
   Role,
+  SecurityAuditLogDTO,
+  SystemConfigDTO,
   TaskDTO,
+  UserStatus,
   WorkspaceInviteDTO,
   WorkspaceMemberDTO,
 } from "../shared/types.ts";
@@ -21,6 +30,9 @@ export interface UserRecord {
   image: string | null;
   passwordHash: string | null;
   isDemo: boolean;
+  platformRole: PlatformRole;
+  status: UserStatus;
+  lastActiveAt: string;
   createdAt: string;
 }
 
@@ -113,6 +125,8 @@ interface DbSnapshot {
   columns: ColumnRecord[];
   tasks: TaskRecord[];
   activities: ActivityRecord[];
+  securityLogs: SecurityAuditLogDTO[];
+  systemConfig: SystemConfigDTO;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), ".korynx-data");
@@ -120,6 +134,9 @@ const DATA_FILE = path.join(DATA_DIR, "db.json");
 
 let mongoClient: MongoClient | null = null;
 let mongoDb: Db | null = null;
+let mongoConnectPromise: Promise<Db | null> | null = null;
+let mongoRetryAfter = 0;
+let mongoWarned = false;
 let writeQueue: Promise<void> = Promise.resolve();
 let memorySnapshot: DbSnapshot | null = null;
 
@@ -127,13 +144,37 @@ export function newId(): string {
   return crypto.randomBytes(12).toString("hex");
 }
 
-export function toPublicUser(u: UserRecord): PublicUser {
+function defaultSystemConfig(): SystemConfigDTO {
   return {
-    id: u.id,
-    name: u.name,
-    email: u.email,
-    image: u.image,
-    isDemo: u.isDemo,
+    id: "global",
+    enableNewSignups: true,
+    enableGuestDemo: false,
+    maintenanceMode: false,
+    updatedAt: new Date().toISOString(),
+    updatedByEmail: null,
+  };
+}
+
+export function normalizeUser(u: UserRecord): UserRecord {
+  return {
+    ...u,
+    platformRole: u.platformRole || "MEMBER",
+    status: u.status || "ACTIVE",
+    lastActiveAt: u.lastActiveAt || u.createdAt || new Date().toISOString(),
+  };
+}
+
+export function toPublicUser(u: UserRecord): PublicUser {
+  const norm = normalizeUser(u);
+  return {
+    id: norm.id,
+    name: norm.name,
+    email: norm.email,
+    image: norm.image,
+    isDemo: norm.isDemo,
+    platformRole: norm.platformRole,
+    status: norm.status,
+    lastActiveAt: norm.lastActiveAt,
   };
 }
 
@@ -147,42 +188,85 @@ function createEmptySnapshot(): DbSnapshot {
     columns: [],
     tasks: [],
     activities: [],
+    securityLogs: [],
+    systemConfig: defaultSystemConfig(),
   };
 }
 
+function isPlaceholderMongoUri(uri: string): boolean {
+  const lower = uri.toLowerCase();
+  return (
+    lower.includes("<password>") ||
+    lower.includes("<username>") ||
+    lower.includes("my_database_url") ||
+    /@cluster0\.mongodb\.net(?:\/|\?|$)/i.test(uri)
+  );
+}
+
 async function getMongo(): Promise<Db | null> {
-  const uri = process.env.DATABASE_URL || process.env.MONGODB_URI;
-  if (!uri || !uri.startsWith("mongodb")) return null;
+  const uri = (process.env.DATABASE_URL || process.env.MONGODB_URI || "").trim();
+  if (!uri || !uri.startsWith("mongodb") || isPlaceholderMongoUri(uri)) {
+    return null;
+  }
   if (mongoDb) return mongoDb;
+  if (Date.now() < mongoRetryAfter) return null;
+  if (mongoConnectPromise) return mongoConnectPromise;
 
-  mongoClient = new MongoClient(uri);
-  await mongoClient.connect();
-  mongoDb = mongoClient.db();
+  mongoConnectPromise = (async () => {
+    const client = new MongoClient(uri, {
+      serverSelectionTimeoutMS: 2500,
+      connectTimeoutMS: 2500,
+    });
+    try {
+      await client.connect();
+      const db = client.db();
 
-  await Promise.all([
-    mongoDb.collection("users").createIndex({ email: 1 }, { unique: true }),
-    mongoDb.collection("workspaces").createIndex({ slug: 1 }, { unique: true }),
-    mongoDb
-      .collection("members")
-      .createIndex({ userId: 1, workspaceId: 1 }, { unique: true }),
-    mongoDb.collection("invites").createIndex({ token: 1 }, { unique: true }),
-    mongoDb.collection("boards").createIndex({ workspaceId: 1 }),
-    mongoDb.collection("columns").createIndex({ boardId: 1, position: 1 }),
-    mongoDb.collection("tasks").createIndex({ columnId: 1, position: 1 }),
-    mongoDb.collection("tasks").createIndex({ boardId: 1 }),
-    mongoDb.collection("activities").createIndex({ workspaceId: 1, createdAt: -1 }),
-  ]);
+      await Promise.all([
+        db.collection("users").createIndex({ email: 1 }, { unique: true }),
+        db.collection("workspaces").createIndex({ slug: 1 }, { unique: true }),
+        db
+          .collection("members")
+          .createIndex({ userId: 1, workspaceId: 1 }, { unique: true }),
+        db.collection("invites").createIndex({ token: 1 }, { unique: true }),
+        db.collection("boards").createIndex({ workspaceId: 1 }),
+        db.collection("columns").createIndex({ boardId: 1, position: 1 }),
+        db.collection("tasks").createIndex({ columnId: 1, position: 1 }),
+        db.collection("tasks").createIndex({ boardId: 1 }),
+        db.collection("activities").createIndex({ workspaceId: 1, createdAt: -1 }),
+        db.collection("securityLogs").createIndex({ createdAt: -1 }),
+      ]);
 
-  return mongoDb;
+      mongoClient = client;
+      mongoDb = db;
+      return mongoDb;
+    } catch (err) {
+      await client.close().catch(() => undefined);
+      mongoClient = null;
+      mongoDb = null;
+      mongoRetryAfter = Date.now() + 5 * 60 * 1000;
+      if (!mongoWarned) {
+        mongoWarned = true;
+        const message = err instanceof Error ? err.message : String(err);
+        console.warn(
+          `[KORYNX] MongoDB unavailable (${message}); falling back to local persistent storage.`
+        );
+      }
+      return null;
+    } finally {
+      mongoConnectPromise = null;
+    }
+  })();
+
+  return mongoConnectPromise;
 }
 
 async function loadLocalSnapshot(): Promise<DbSnapshot> {
   if (memorySnapshot) return memorySnapshot;
   try {
     const raw = await fs.readFile(DATA_FILE, "utf8");
-    const parsed = JSON.parse(raw) as DbSnapshot;
+    const parsed = JSON.parse(raw) as Partial<DbSnapshot>;
     memorySnapshot = {
-      users: parsed.users || [],
+      users: (parsed.users || []).map(normalizeUser),
       workspaces: parsed.workspaces || [],
       members: parsed.members || [],
       invites: parsed.invites || [],
@@ -190,6 +274,8 @@ async function loadLocalSnapshot(): Promise<DbSnapshot> {
       columns: parsed.columns || [],
       tasks: parsed.tasks || [],
       activities: parsed.activities || [],
+      securityLogs: parsed.securityLogs || [],
+      systemConfig: parsed.systemConfig || defaultSystemConfig(),
     };
     return memorySnapshot;
   } catch {
@@ -201,29 +287,156 @@ async function loadLocalSnapshot(): Promise<DbSnapshot> {
 
 async function persistLocalSnapshot(snapshot: DbSnapshot): Promise<void> {
   memorySnapshot = snapshot;
-  writeQueue = writeQueue.then(async () => {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    const tmpFile = `${DATA_FILE}.${process.pid}.tmp`;
-    await fs.writeFile(tmpFile, JSON.stringify(snapshot, null, 2), "utf8");
-    await fs.rename(tmpFile, DATA_FILE);
-  });
+  writeQueue = writeQueue
+    .then(async () => {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      const tmpFile = `${DATA_FILE}.${process.pid}.tmp`;
+      await fs.writeFile(tmpFile, JSON.stringify(snapshot, null, 2), "utf8");
+      await fs.rename(tmpFile, DATA_FILE);
+    })
+    .catch((err) => {
+      console.warn(
+        "[KORYNX] Local snapshot disk write skipped:",
+        err instanceof Error ? err.message : String(err)
+      );
+    });
   await writeQueue;
 }
 
+function getConfiguredAdminCredentials() {
+  return {
+    email: (process.env.ADMIN_EMAIL || "admin@korynx.app").trim().toLowerCase(),
+    password: process.env.ADMIN_PASSWORD || "admin",
+  };
+}
+
+function getConfiguredSuperAdminCredentials() {
+  return {
+    email: (process.env.SUPER_ADMIN_EMAIL || process.env.DEMO_USER_EMAIL || "sam@korynx.app")
+      .trim()
+      .toLowerCase(),
+    password: process.env.SUPER_ADMIN_PASSWORD || "sam",
+  };
+}
+
+export async function seedSuperAdminAccount(): Promise<UserRecord> {
+  const { email: superEmail, password: superPassword } = getConfiguredSuperAdminCredentials();
+  const existing =
+    (await store.findUserByEmail(superEmail)) ||
+    (superEmail !== "superadmin@korynx.app"
+      ? await store.findUserByEmail("superadmin@korynx.app")
+      : null);
+
+  if (existing) {
+    const needsUpgrade =
+      existing.email !== superEmail ||
+      existing.isDemo ||
+      existing.platformRole !== "SUPER_ADMIN" ||
+      existing.name !== "Sam" ||
+      Boolean(process.env.SUPER_ADMIN_PASSWORD);
+
+    if (needsUpgrade) {
+      const updated = await store.syncSeededUser(existing.id, {
+        name: "Sam",
+        email: superEmail,
+        passwordHash: await bcrypt.hash(superPassword, 10),
+        isDemo: false,
+        platformRole: "SUPER_ADMIN",
+        status: "ACTIVE",
+      });
+      if (updated) return updated;
+    }
+    return normalizeUser(existing);
+  }
+
+  const now = new Date().toISOString();
+  const superAdmin = await store.createUser({
+    id: newId(),
+    name: "Sam",
+    email: superEmail,
+    image: null,
+    passwordHash: await bcrypt.hash(superPassword, 10),
+    isDemo: false,
+    platformRole: "SUPER_ADMIN",
+    status: "ACTIVE",
+    lastActiveAt: now,
+    createdAt: now,
+  });
+
+  // Attach Super Admin to existing workspaces if any exist
+  const allWorkspaces = await store.listAllWorkspacesRaw();
+  for (const ws of allWorkspaces) {
+    const member = await store.findMember(superAdmin.id, ws.id);
+    if (!member) {
+      await store.createMember({
+        id: newId(),
+        role: "ADMIN",
+        userId: superAdmin.id,
+        workspaceId: ws.id,
+        joinedAt: now,
+      });
+    }
+  }
+
+  return superAdmin;
+}
+
 export async function seedDemoAccount(): Promise<UserRecord> {
-  const demoEmail = (process.env.DEMO_USER_EMAIL || "demo@korynx.app").toLowerCase();
-  const existing = await store.findUserByEmail(demoEmail);
-  if (existing) return existing;
+  const { email: adminEmail, password: adminPassword } = getConfiguredAdminCredentials();
+  const existing = await store.findUserByEmail(adminEmail);
+  if (existing) {
+    if (existing.isDemo || existing.platformRole !== "ADMIN" || process.env.ADMIN_PASSWORD) {
+      await store.syncSeededUser(existing.id, {
+        name: "Admin",
+        isDemo: false,
+        platformRole: "ADMIN",
+        ...(process.env.ADMIN_PASSWORD
+          ? { passwordHash: await bcrypt.hash(adminPassword, 10) }
+          : {}),
+      });
+    }
+    await seedSuperAdminAccount();
+    return normalizeUser(existing);
+  }
 
   const now = new Date().toISOString();
   const demoUser = await store.createUser({
     id: newId(),
-    name: "Alex Rivera",
-    email: demoEmail,
+    name: "Admin",
+    email: adminEmail,
     image: null,
-    passwordHash: null,
-    isDemo: true,
+    passwordHash: await bcrypt.hash(adminPassword, 10),
+    isDemo: false,
+    platformRole: "ADMIN",
+    status: "ACTIVE",
+    lastActiveAt: now,
     createdAt: now,
+  });
+
+  const maya = await store.createUser({
+    id: newId(),
+    name: "Maya Lin",
+    email: "maya@korynx.app",
+    image: null,
+    passwordHash: await bcrypt.hash("MayaDemo2026!", 10),
+    isDemo: false,
+    platformRole: "MEMBER",
+    status: "ACTIVE",
+    lastActiveAt: new Date(Date.now() - 3600000).toISOString(),
+    createdAt: new Date(Date.now() - 86400000 * 3).toISOString(),
+  });
+
+  const jordan = await store.createUser({
+    id: newId(),
+    name: "Jordan Vance",
+    email: "jordan@korynx.app",
+    image: null,
+    passwordHash: await bcrypt.hash("JordanDemo2026!", 10),
+    isDemo: false,
+    platformRole: "MEMBER",
+    status: "ACTIVE",
+    lastActiveAt: new Date(Date.now() - 7200000).toISOString(),
+    createdAt: new Date(Date.now() - 86400000 * 5).toISOString(),
   });
 
   // Seed a realistic workspace if demo user has no workspaces yet
@@ -242,6 +455,22 @@ export async function seedDemoAccount(): Promise<UserRecord> {
     id: newId(),
     role: "ADMIN",
     userId: demoUser.id,
+    workspaceId: ws.id,
+    joinedAt: now,
+  });
+
+  await store.createMember({
+    id: newId(),
+    role: "EDITOR",
+    userId: maya.id,
+    workspaceId: ws.id,
+    joinedAt: now,
+  });
+
+  await store.createMember({
+    id: newId(),
+    role: "VIEWER",
+    userId: jordan.id,
     workspaceId: ws.id,
     joinedAt: now,
   });
@@ -425,6 +654,85 @@ export async function seedDemoAccount(): Promise<UserRecord> {
     createdAt: new Date(Date.now() - 120000).toISOString(),
   });
 
+  // Secondary workspace for Workspace Oversight visibility
+  const ws2 = await store.createWorkspace({
+    id: newId(),
+    name: "Enterprise Design Ops",
+    slug: "enterprise-design-ops",
+    description: "Design tokens, accessibility audits, and release coordination.",
+    ownerId: maya.id,
+    createdAt: new Date(Date.now() - 86400000 * 2).toISOString(),
+    updatedAt: now,
+  });
+  await store.createMember({
+    id: newId(),
+    role: "ADMIN",
+    userId: maya.id,
+    workspaceId: ws2.id,
+    joinedAt: now,
+  });
+  const board2 = await store.createBoard({
+    id: newId(),
+    title: "Design System v2",
+    description: "UI component standardization",
+    workspaceId: ws2.id,
+    taskSeq: 2,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const b2Col = await store.createColumn({
+    id: newId(),
+    title: "Backlog",
+    position: 1000,
+    color: "#64748b",
+    boardId: board2.id,
+    createdAt: now,
+    updatedAt: now,
+  });
+  await store.createTask({
+    id: newId(),
+    key: "KRN-1",
+    title: "Audit contrast ratios for dark mode cards",
+    description: "Verify WCAG AA 4.5:1 compliance across Kanban columns.",
+    position: 1000,
+    priority: "HIGH",
+    labels: ["a11y", "design"],
+    dueDate: null,
+    columnId: b2Col.id,
+    boardId: board2.id,
+    assigneeId: maya.id,
+    creatorId: maya.id,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await store.createSecurityLog({
+    id: newId(),
+    eventType: "USER_REGISTERED",
+    severity: "INFO",
+    actorId: maya.id,
+    actorEmail: maya.email,
+    target: ws2.name,
+    details: "Workspace created and RBAC initialized",
+    ipAddress: "198.51.100.42",
+    userAgent: "Chrome / macOS",
+    createdAt: new Date(Date.now() - 7200000).toISOString(),
+  });
+
+  await store.createSecurityLog({
+    id: newId(),
+    eventType: "ROLE_CHANGE",
+    severity: "WARNING",
+    actorId: demoUser.id,
+    actorEmail: demoUser.email,
+    target: jordan.email,
+    details: "Assigned workspace role VIEWER in Korynx Product Lab",
+    ipAddress: "203.0.113.19",
+    userAgent: "Firefox / Linux",
+    createdAt: new Date(Date.now() - 3600000).toISOString(),
+  });
+
+  await seedSuperAdminAccount();
   return demoUser;
 }
 
@@ -449,20 +757,69 @@ export const store = {
   async findUserByEmail(email: string): Promise<UserRecord | null> {
     const normalized = email.toLowerCase();
     const c = await col<UserRecord>("users");
-    if (c) return stripMongoId(await c.findOne({ email: normalized }));
+    if (c) {
+      const doc = stripMongoId(await c.findOne({ email: normalized }));
+      return doc ? normalizeUser(doc) : null;
+    }
     const db = await loadLocalSnapshot();
-    return db.users.find((u) => u.email === normalized) ?? null;
+    const found = db.users.find((u) => u.email === normalized);
+    return found ? normalizeUser(found) : null;
+  },
+
+  async findUserByLoginIdentifier(identifier: string): Promise<UserRecord | null> {
+    const clean = identifier.trim().toLowerCase();
+    const byEmail = await store.findUserByEmail(clean);
+    if (byEmail) return byEmail;
+
+    const { email: adminEmail } = getConfiguredAdminCredentials();
+    const { email: superEmail } = getConfiguredSuperAdminCredentials();
+
+    const matchesIdentifier = (u: UserRecord) =>
+      u.name.toLowerCase() === clean ||
+      (clean === "admin" && u.email === adminEmail) ||
+      ((clean === "sam" || clean === "superadmin") && u.email === superEmail);
+
+    const c = await col<UserRecord>("users");
+    if (c) {
+      const all = (await c.find({}).toArray()).map((d) => normalizeUser(stripMongoId(d)!));
+      return all.find(matchesIdentifier) ?? null;
+    }
+    const db = await loadLocalSnapshot();
+    const found = db.users.find(matchesIdentifier);
+    return found ? normalizeUser(found) : null;
+  },
+
+  async syncSeededUser(
+    userId: string,
+    patch: Partial<Pick<UserRecord, "name" | "email" | "passwordHash" | "isDemo" | "platformRole" | "status">>
+  ): Promise<UserRecord | null> {
+    const c = await col<UserRecord>("users");
+    if (c) {
+      await c.updateOne({ id: userId }, { $set: patch });
+      const doc = stripMongoId(await c.findOne({ id: userId }));
+      return doc ? normalizeUser(doc) : null;
+    }
+    const db = await loadLocalSnapshot();
+    const target = db.users.find((u) => u.id === userId);
+    if (!target) return null;
+    Object.assign(target, patch);
+    await persistLocalSnapshot(db);
+    return normalizeUser(target);
   },
 
   async findUserById(id: string): Promise<UserRecord | null> {
     const c = await col<UserRecord>("users");
-    if (c) return stripMongoId(await c.findOne({ id }));
+    if (c) {
+      const doc = stripMongoId(await c.findOne({ id }));
+      return doc ? normalizeUser(doc) : null;
+    }
     const db = await loadLocalSnapshot();
-    return db.users.find((u) => u.id === id) ?? null;
+    const found = db.users.find((u) => u.id === id);
+    return found ? normalizeUser(found) : null;
   },
 
   async createUser(user: UserRecord): Promise<UserRecord> {
-    const normalized = { ...user, email: user.email.toLowerCase() };
+    const normalized = normalizeUser({ ...user, email: user.email.toLowerCase() });
     const c = await col<UserRecord>("users");
     if (c) {
       await c.insertOne({ ...normalized });
@@ -472,6 +829,21 @@ export const store = {
     db.users.push(normalized);
     await persistLocalSnapshot(db);
     return normalized;
+  },
+
+  async touchUserLastActive(userId: string): Promise<void> {
+    const now = new Date().toISOString();
+    const c = await col<UserRecord>("users");
+    if (c) {
+      await c.updateOne({ id: userId }, { $set: { lastActiveAt: now } });
+      return;
+    }
+    const db = await loadLocalSnapshot();
+    const user = db.users.find((u) => u.id === userId);
+    if (user) {
+      user.lastActiveAt = now;
+      await persistLocalSnapshot(db);
+    }
   },
 
   // Workspaces
@@ -980,5 +1352,330 @@ export const store = {
         actorImage: actor?.image ?? null,
       };
     });
+  },
+
+  // =========================================================================
+  // Super Admin Control Panel Queries & Mutations
+  // =========================================================================
+
+  async listAllWorkspacesRaw(): Promise<WorkspaceRecord[]> {
+    const c = await col<WorkspaceRecord>("workspaces");
+    if (c) return (await c.find({}).toArray()).map((d) => stripMongoId(d)!);
+    const db = await loadLocalSnapshot();
+    return db.workspaces;
+  },
+
+  async getSystemConfig(): Promise<SystemConfigDTO> {
+    const c = await col<SystemConfigDTO>("systemConfig");
+    if (c) {
+      const existing = stripMongoId(await c.findOne({ id: "global" }));
+      if (existing) return existing;
+      const def = defaultSystemConfig();
+      await c.insertOne({ ...def });
+      return def;
+    }
+    const db = await loadLocalSnapshot();
+    if (!db.systemConfig) {
+      db.systemConfig = defaultSystemConfig();
+      await persistLocalSnapshot(db);
+    }
+    return db.systemConfig;
+  },
+
+  async updateSystemConfig(
+    patch: Partial<Pick<SystemConfigDTO, "enableNewSignups" | "enableGuestDemo" | "maintenanceMode">>,
+    actorEmail: string
+  ): Promise<SystemConfigDTO> {
+    const current = await store.getSystemConfig();
+    const updated: SystemConfigDTO = {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+      updatedByEmail: actorEmail,
+    };
+
+    const c = await col<SystemConfigDTO>("systemConfig");
+    if (c) {
+      await c.updateOne({ id: "global" }, { $set: updated }, { upsert: true });
+      return updated;
+    }
+    const db = await loadLocalSnapshot();
+    db.systemConfig = updated;
+    await persistLocalSnapshot(db);
+    return updated;
+  },
+
+  async createSecurityLog(log: SecurityAuditLogDTO): Promise<SecurityAuditLogDTO> {
+    const c = await col<SecurityAuditLogDTO>("securityLogs");
+    if (c) {
+      await c.insertOne({ ...log });
+      return log;
+    }
+    const db = await loadLocalSnapshot();
+    db.securityLogs.unshift(log);
+    if (db.securityLogs.length > 1000) {
+      db.securityLogs = db.securityLogs.slice(0, 1000);
+    }
+    await persistLocalSnapshot(db);
+    return log;
+  },
+
+  async listSecurityLogs(limit = 200): Promise<SecurityAuditLogDTO[]> {
+    const c = await col<SecurityAuditLogDTO>("securityLogs");
+    if (c) {
+      return (await c.find({}).sort({ createdAt: -1 }).limit(limit).toArray()).map(
+        (d) => stripMongoId(d)!
+      );
+    }
+    const db = await loadLocalSnapshot();
+    return [...db.securityLogs]
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  },
+
+  async getAdminOverview(): Promise<AdminOverviewDTO> {
+    const uCol = await col<UserRecord>("users");
+    const wCol = await col<WorkspaceRecord>("workspaces");
+    const bCol = await col<BoardRecord>("boards");
+    const tCol = await col<TaskRecord>("tasks");
+    const sCol = await col<SecurityAuditLogDTO>("securityLogs");
+
+    const systemConfig = await store.getSystemConfig();
+    const mongoActive = await store.isMongoActive();
+
+    if (uCol && wCol && bCol && tCol && sCol) {
+      const users = (await uCol.find({}).toArray()).map((d) => normalizeUser(stripMongoId(d)!));
+      const [activeWorkspaces, totalBoards, totalTasks, totalSecurityEvents] = await Promise.all([
+        wCol.countDocuments({}),
+        bCol.countDocuments({}),
+        tCol.countDocuments({}),
+        sCol.countDocuments({}),
+      ]);
+      const suspendedUsers = users.filter((u) => u.status === "SUSPENDED").length;
+      return {
+        totalUsers: users.length,
+        activeUsers: users.length - suspendedUsers,
+        suspendedUsers,
+        activeWorkspaces,
+        totalBoards,
+        totalTasks,
+        totalSecurityEvents,
+        systemConfig,
+        storageEngine: mongoActive ? "mongodb" : "local-persistent",
+      };
+    }
+
+    const db = await loadLocalSnapshot();
+    const users = db.users.map(normalizeUser);
+    const suspendedUsers = users.filter((u) => u.status === "SUSPENDED").length;
+    return {
+      totalUsers: users.length,
+      activeUsers: users.length - suspendedUsers,
+      suspendedUsers,
+      activeWorkspaces: db.workspaces.length,
+      totalBoards: db.boards.length,
+      totalTasks: db.tasks.length,
+      totalSecurityEvents: db.securityLogs.length,
+      systemConfig,
+      storageEngine: "local-persistent",
+    };
+  },
+
+  async listAllUsersAdmin(): Promise<AdminUserDTO[]> {
+    const uCol = await col<UserRecord>("users");
+    const mCol = await col<MemberRecord>("members");
+
+    let users: UserRecord[];
+    let members: MemberRecord[];
+
+    if (uCol && mCol) {
+      users = (await uCol.find({}).sort({ createdAt: -1 }).toArray()).map((d) =>
+        normalizeUser(stripMongoId(d)!)
+      );
+      members = (await mCol.find({}).toArray()).map((d) => stripMongoId(d)!);
+    } else {
+      const db = await loadLocalSnapshot();
+      users = db.users.map(normalizeUser).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      members = db.members;
+    }
+
+    return users.map((u) => ({
+      ...toPublicUser(u),
+      workspaceCount: members.filter((m) => m.userId === u.id).length,
+      createdAt: u.createdAt,
+    }));
+  },
+
+  async countSuperAdmins(): Promise<number> {
+    const users = await store.listAllUsersAdmin();
+    return users.filter((u) => u.platformRole === "SUPER_ADMIN" && u.status === "ACTIVE").length;
+  },
+
+  async updateUserAdmin(
+    userId: string,
+    patch: Partial<Pick<UserRecord, "platformRole" | "status">>
+  ): Promise<UserRecord | null> {
+    const c = await col<UserRecord>("users");
+    if (c) {
+      await c.updateOne({ id: userId }, { $set: patch });
+      const doc = stripMongoId(await c.findOne({ id: userId }));
+      return doc ? normalizeUser(doc) : null;
+    }
+    const db = await loadLocalSnapshot();
+    const target = db.users.find((u) => u.id === userId);
+    if (!target) return null;
+    Object.assign(target, patch);
+    await persistLocalSnapshot(db);
+    return normalizeUser(target);
+  },
+
+  async deleteUserAdmin(userId: string): Promise<void> {
+    const uCol = await col<UserRecord>("users");
+    const mCol = await col<MemberRecord>("members");
+    const tCol = await col<TaskRecord>("tasks");
+    if (uCol && mCol && tCol) {
+      await Promise.all([
+        uCol.deleteOne({ id: userId }),
+        mCol.deleteMany({ userId }),
+        tCol.updateMany({ assigneeId: userId }, { $set: { assigneeId: null } }),
+      ]);
+      return;
+    }
+    const db = await loadLocalSnapshot();
+    db.users = db.users.filter((u) => u.id !== userId);
+    db.members = db.members.filter((m) => m.userId !== userId);
+    for (const t of db.tasks) {
+      if (t.assigneeId === userId) t.assigneeId = null;
+    }
+    await persistLocalSnapshot(db);
+  },
+
+  async listAllWorkspacesAdmin(): Promise<AdminWorkspaceDTO[]> {
+    const wCol = await col<WorkspaceRecord>("workspaces");
+    const uCol = await col<UserRecord>("users");
+    const mCol = await col<MemberRecord>("members");
+    const bCol = await col<BoardRecord>("boards");
+    const tCol = await col<TaskRecord>("tasks");
+
+    let workspaces: WorkspaceRecord[];
+    let users: UserRecord[];
+    let members: MemberRecord[];
+    let boards: BoardRecord[];
+    let tasks: TaskRecord[];
+
+    if (wCol && uCol && mCol && bCol && tCol) {
+      [workspaces, users, members, boards, tasks] = await Promise.all([
+        wCol.find({}).sort({ createdAt: -1 }).toArray().then((r) => r.map((d) => stripMongoId(d)!)),
+        uCol.find({}).toArray().then((r) => r.map((d) => normalizeUser(stripMongoId(d)!))),
+        mCol.find({}).toArray().then((r) => r.map((d) => stripMongoId(d)!)),
+        bCol.find({}).toArray().then((r) => r.map((d) => stripMongoId(d)!)),
+        tCol.find({}).toArray().then((r) => r.map((d) => stripMongoId(d)!)),
+      ]);
+    } else {
+      const db = await loadLocalSnapshot();
+      workspaces = [...db.workspaces].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      users = db.users.map(normalizeUser);
+      members = db.members;
+      boards = db.boards;
+      tasks = db.tasks;
+    }
+
+    const userMap = new Map(users.map((u) => [u.id, u]));
+
+    return workspaces.map((w) => {
+      const owner = userMap.get(w.ownerId);
+      const wsBoards = boards.filter((b) => b.workspaceId === w.id);
+      const wsBoardIds = new Set(wsBoards.map((b) => b.id));
+      return {
+        id: w.id,
+        name: w.name,
+        slug: w.slug,
+        description: w.description,
+        ownerName: owner?.name || "Unknown Owner",
+        ownerEmail: owner?.email || "unknown",
+        memberCount: members.filter((m) => m.workspaceId === w.id).length,
+        boardCount: wsBoards.length,
+        taskCount: tasks.filter((t) => wsBoardIds.has(t.boardId)).length,
+        createdAt: w.createdAt,
+      };
+    });
+  },
+
+  async inspectWorkspaceAdmin(workspaceId: string): Promise<AdminWorkspaceInspectDTO | null> {
+    const all = await store.listAllWorkspacesAdmin();
+    const summary = all.find((w) => w.id === workspaceId);
+    if (!summary) return null;
+
+    const [members, recentActivities, bCol, tCol] = await Promise.all([
+      store.listWorkspaceMembers(workspaceId),
+      store.listActivities(workspaceId, undefined, 25),
+      col<BoardRecord>("boards"),
+      col<TaskRecord>("tasks"),
+    ]);
+
+    let wsBoards: BoardRecord[];
+    let wsTasks: TaskRecord[];
+
+    if (bCol && tCol) {
+      wsBoards = (await bCol.find({ workspaceId }).toArray()).map((d) => stripMongoId(d)!);
+      const boardIds = wsBoards.map((b) => b.id);
+      wsTasks = boardIds.length
+        ? (await tCol.find({ boardId: { $in: boardIds } }).toArray()).map((d) => stripMongoId(d)!)
+        : [];
+    } else {
+      const db = await loadLocalSnapshot();
+      wsBoards = db.boards.filter((b) => b.workspaceId === workspaceId);
+      const boardIds = new Set(wsBoards.map((b) => b.id));
+      wsTasks = db.tasks.filter((t) => boardIds.has(t.boardId));
+    }
+
+    return {
+      workspace: summary,
+      boards: wsBoards.map((b) => ({
+        id: b.id,
+        title: b.title,
+        taskCount: wsTasks.filter((t) => t.boardId === b.id).length,
+      })),
+      members,
+      recentActivities,
+    };
+  },
+
+  async deleteWorkspaceAdmin(workspaceId: string): Promise<void> {
+    const wCol = await col<WorkspaceRecord>("workspaces");
+    const mCol = await col<MemberRecord>("members");
+    const iCol = await col<InviteRecord>("invites");
+    const bCol = await col<BoardRecord>("boards");
+    const cCol = await col<ColumnRecord>("columns");
+    const tCol = await col<TaskRecord>("tasks");
+    const aCol = await col<ActivityRecord>("activities");
+
+    if (wCol && mCol && iCol && bCol && cCol && tCol && aCol) {
+      const boards = (await bCol.find({ workspaceId }).toArray()).map((d) => stripMongoId(d)!);
+      const boardIds = boards.map((b) => b.id);
+      await Promise.all([
+        wCol.deleteOne({ id: workspaceId }),
+        mCol.deleteMany({ workspaceId }),
+        iCol.deleteMany({ workspaceId }),
+        bCol.deleteMany({ workspaceId }),
+        boardIds.length ? cCol.deleteMany({ boardId: { $in: boardIds } }) : Promise.resolve(),
+        boardIds.length ? tCol.deleteMany({ boardId: { $in: boardIds } }) : Promise.resolve(),
+        aCol.deleteMany({ workspaceId }),
+      ]);
+      return;
+    }
+
+    const db = await loadLocalSnapshot();
+    const boardIds = new Set(
+      db.boards.filter((b) => b.workspaceId === workspaceId).map((b) => b.id)
+    );
+    db.workspaces = db.workspaces.filter((w) => w.id !== workspaceId);
+    db.members = db.members.filter((m) => m.workspaceId !== workspaceId);
+    db.invites = db.invites.filter((i) => i.workspaceId !== workspaceId);
+    db.boards = db.boards.filter((b) => b.workspaceId !== workspaceId);
+    db.columns = db.columns.filter((c) => !boardIds.has(c.boardId));
+    db.tasks = db.tasks.filter((t) => !boardIds.has(t.boardId));
+    db.activities = db.activities.filter((a) => a.workspaceId !== workspaceId);
+    await persistLocalSnapshot(db);
   },
 };

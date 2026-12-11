@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import Pusher from "pusher-js";
 import type { PresenceMember, RealtimeBoardEvent } from "../shared/types";
-import { api } from "../lib/api";
+import { api, getAuthToken } from "../lib/api";
 
 interface UseRealtimeBoardOptions {
   boardId: string | null;
@@ -32,9 +33,43 @@ export function useRealtimeBoard({
 
     let cancelled = false;
     let ws: WebSocket | null = null;
+    let pusherClient: Pusher | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempts = 0;
     let hasConnectedOnce = false;
+
+    const pusherKey = import.meta.env.VITE_PUSHER_KEY as string | undefined;
+    const pusherCluster = import.meta.env.VITE_PUSHER_CLUSTER as string | undefined;
+
+    if (pusherKey && pusherCluster) {
+      const token = getAuthToken();
+      pusherClient = new Pusher(pusherKey, {
+        cluster: pusherCluster,
+        channelAuthorization: {
+          endpoint: "/api/pusher/auth",
+          transport: "ajax",
+          headers: {
+            "X-Requested-With": "Korynx",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+        },
+      });
+      const channel = pusherClient.subscribe(`private-board-${boardId}`);
+      const eventTypes: RealtimeBoardEvent["type"][] = [
+        "task:created",
+        "task:updated",
+        "task:moved",
+        "task:deleted",
+        "column:created",
+        "column:updated",
+        "column:deleted",
+      ];
+      for (const evt of eventTypes) {
+        channel.bind(evt, (payload: RealtimeBoardEvent) => {
+          onEventRef.current(payload);
+        });
+      }
+    }
 
     async function connect() {
       if (cancelled || !boardId) return;
@@ -71,7 +106,7 @@ export function useRealtimeBoard({
             }
             onEventRef.current(event);
           } catch {
-            // Ignore malformed message frames
+            // Ignore malformed frames
           }
         };
 
@@ -103,6 +138,10 @@ export function useRealtimeBoard({
       if (ws) {
         ws.onclose = null;
         ws.close();
+      }
+      if (pusherClient) {
+        pusherClient.unsubscribe(`private-board-${boardId}`);
+        pusherClient.disconnect();
       }
     };
   }, [boardId]);

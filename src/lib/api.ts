@@ -1,11 +1,19 @@
 import type {
   ActivityLogDTO,
+  AdminOverviewDTO,
+  AdminUserDTO,
+  AdminWorkspaceDTO,
+  AdminWorkspaceInspectDTO,
   BoardDetailDTO,
   ColumnDTO,
+  PlatformRole,
   Priority,
   PublicUser,
   Role,
+  SecurityAuditLogDTO,
+  SystemConfigDTO,
   TaskDTO,
+  UserStatus,
   WorkspaceInviteDTO,
   WorkspaceMemberDTO,
   WorkspaceSummary,
@@ -15,6 +23,10 @@ let inMemoryToken: string | null = null;
 
 export function setAuthToken(token: string | null) {
   inMemoryToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryToken;
 }
 
 export class ApiClientError extends Error {
@@ -67,13 +79,6 @@ export const api = {
       const res = await request<{ user: PublicUser; token: string }>("/api/auth/register", {
         method: "POST",
         body: JSON.stringify({ name, email, password, skipDefaultWorkspace }),
-      });
-      setAuthToken(res.token);
-      return res.user;
-    },
-    async demoLogin() {
-      const res = await request<{ user: PublicUser; token: string }>("/api/auth/demo", {
-        method: "POST",
       });
       setAuthToken(res.token);
       return res.user;
@@ -217,6 +222,44 @@ export const api = {
     delete: (taskId: string) =>
       request<{ deleted: boolean; activity: ActivityLogDTO }>(`/api/tasks/${taskId}`, {
         method: "DELETE",
+      }),
+  },
+
+  system: {
+    status: () => request<{ systemConfig: SystemConfigDTO }>("/api/system/status"),
+  },
+
+  admin: {
+    overview: () => request<{ overview: AdminOverviewDTO }>("/api/admin/overview"),
+    users: () => request<{ users: AdminUserDTO[] }>("/api/admin/users"),
+    updateUser: (
+      userId: string,
+      data: { platformRole?: PlatformRole; status?: UserStatus }
+    ) =>
+      request<{ user: PublicUser }>(`/api/admin/users/${userId}`, {
+        method: "PATCH",
+        body: JSON.stringify(data),
+      }),
+    deleteUser: (userId: string) =>
+      request<{ deleted: boolean }>(`/api/admin/users/${userId}`, {
+        method: "DELETE",
+      }),
+    workspaces: () => request<{ workspaces: AdminWorkspaceDTO[] }>("/api/admin/workspaces"),
+    inspectWorkspace: (workspaceId: string) =>
+      request<{ detail: AdminWorkspaceInspectDTO }>(
+        `/api/admin/workspaces/${workspaceId}/inspect`
+      ),
+    deleteWorkspace: (workspaceId: string) =>
+      request<{ deleted: boolean }>(`/api/admin/workspaces/${workspaceId}`, {
+        method: "DELETE",
+      }),
+    auditLogs: () => request<{ logs: SecurityAuditLogDTO[] }>("/api/admin/audit-logs"),
+    updateSystemConfig: (
+      data: Partial<Pick<SystemConfigDTO, "enableNewSignups" | "enableGuestDemo" | "maintenanceMode">>
+    ) =>
+      request<{ systemConfig: SystemConfigDTO }>("/api/admin/system-config", {
+        method: "PATCH",
+        body: JSON.stringify(data),
       }),
   },
 };

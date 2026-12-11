@@ -14,13 +14,15 @@ import {
 import {
   ApiError,
   assertSameOriginOrHeader,
+  extractClientMetadata,
   handleApiError,
   requireBoardRole,
   requireSession,
   requireWorkspaceRole,
 } from "./permissions.ts";
 import { broadcastBoardEvent, getPusherServer } from "./realtime.ts";
-import { newId, seedDemoAccount, store, toPublicUser } from "./store.ts";
+import { createAdminRouter } from "./adminRoutes.ts";
+import { newId, store, toPublicUser } from "./store.ts";
 
 const registerSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters").max(60),
@@ -29,7 +31,7 @@ const registerSchema = z.object({
 });
 
 const loginSchema = z.object({
-  email: z.string().trim().email("Enter a valid email address").toLowerCase(),
+  email: z.string().trim().min(1, "Email or username is required"),
   password: z.string().min(1, "Password is required"),
 });
 
@@ -130,6 +132,15 @@ export function createApiRouter() {
     });
   });
 
+  router.get("/system/status", async (_req, res) => {
+    try {
+      const systemConfig = await store.getSystemConfig();
+      res.json({ systemConfig });
+    } catch (err) {
+      handleApiError(res, err);
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // Authentication
   // ---------------------------------------------------------------------------
@@ -142,7 +153,7 @@ export function createApiRouter() {
         return;
       }
       const user = await store.findUserById(userId);
-      if (!user) {
+      if (!user || user.status === "SUSPENDED") {
         res.json({ user: null, token: null });
         return;
       }
@@ -154,6 +165,11 @@ export function createApiRouter() {
 
   router.post("/auth/register", async (req, res) => {
     try {
+      const config = await store.getSystemConfig();
+      if (!config.enableNewSignups) {
+        throw new ApiError(403, "New account signups are currently disabled by an administrator");
+      }
+
       const { name, email, password } = registerSchema.parse(req.body);
       const existing = await store.findUserByEmail(email);
       if (existing) {
@@ -169,6 +185,23 @@ export function createApiRouter() {
         image: null,
         passwordHash,
         isDemo: false,
+        platformRole: "MEMBER",
+        status: "ACTIVE",
+        lastActiveAt: now,
+        createdAt: now,
+      });
+
+      const meta = extractClientMetadata(req);
+      await store.createSecurityLog({
+        id: newId(),
+        eventType: "USER_REGISTERED",
+        severity: "INFO",
+        actorId: user.id,
+        actorEmail: user.email,
+        target: user.email,
+        details: `New user account registered (${user.name})`,
+        ipAddress: meta.ipAddress,
+        userAgent: meta.userAgent,
         createdAt: now,
       });
 
@@ -257,13 +290,37 @@ export function createApiRouter() {
   router.post("/auth/login", async (req, res) => {
     try {
       const { email, password } = loginSchema.parse(req.body);
-      const user = await store.findUserByEmail(email);
+      const user = await store.findUserByLoginIdentifier(email);
       if (!user || !user.passwordHash) {
-        throw new ApiError(401, "Invalid email or password");
+        throw new ApiError(401, "Invalid credentials");
+      }
+      if (user.status === "SUSPENDED") {
+        throw new ApiError(403, "This account has been suspended by a Super Admin");
       }
       const valid = await bcrypt.compare(password, user.passwordHash);
       if (!valid) {
-        throw new ApiError(401, "Invalid email or password");
+        throw new ApiError(401, "Invalid credentials");
+      }
+
+      await store.touchUserLastActive(user.id);
+
+      if (user.platformRole === "SUPER_ADMIN" || user.platformRole === "ADMIN") {
+        const meta = extractClientMetadata(req);
+        await store.createSecurityLog({
+          id: newId(),
+          eventType: user.platformRole === "SUPER_ADMIN" ? "SUPER_ADMIN_LOGIN" : "ADMIN_LOGIN",
+          severity: user.platformRole === "SUPER_ADMIN" ? "WARNING" : "INFO",
+          actorId: user.id,
+          actorEmail: user.email,
+          target: user.platformRole === "SUPER_ADMIN" ? "/admin" : "Workspace",
+          details:
+            user.platformRole === "SUPER_ADMIN"
+              ? `Super Admin authenticated (${user.email})`
+              : `Admin authenticated (${user.email})`,
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+          createdAt: new Date().toISOString(),
+        });
       }
 
       const token = signSessionToken(user.id);
@@ -274,15 +331,16 @@ export function createApiRouter() {
     }
   });
 
-  router.post("/auth/demo", async (req, res) => {
-    try {
-      const demoUser = await seedDemoAccount();
-      const token = signSessionToken(demoUser.id);
-      setSessionCookie(req, res, token);
-      res.json({ user: toPublicUser(demoUser), token });
-    } catch (err) {
-      handleApiError(res, err);
-    }
+  router.post("/auth/demo", (_req, res) => {
+    res.status(403).json({
+      error: "Passwordless demo login is disabled. Sign in with your account credentials.",
+    });
+  });
+
+  router.post("/auth/demo-super-admin", (_req, res) => {
+    res.status(403).json({
+      error: "Passwordless Super Admin login is disabled. Sign in with your credentials.",
+    });
   });
 
   router.post("/auth/logout", (req, res) => {
@@ -1141,6 +1199,8 @@ export function createApiRouter() {
       handleApiError(res, err);
     }
   });
+
+  router.use("/admin", createAdminRouter());
 
   return router;
 }

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Menu, UserPlus } from "lucide-react";
+import { Activity, AlertTriangle, Menu, ShieldAlert, UserPlus } from "lucide-react";
 import type {
   ActivityLogDTO,
   BoardDetailDTO,
   PublicUser,
   RealtimeBoardEvent,
   Role,
+  SystemConfigDTO,
   WorkspaceInviteDTO,
   WorkspaceMemberDTO,
   WorkspaceSummary,
@@ -13,6 +14,7 @@ import type {
 import { api } from "./lib/api";
 import { useRealtimeBoard } from "./hooks/useRealtimeBoard";
 import { ActivitySidebar } from "./components/ActivitySidebar";
+import { AdminPanel } from "./components/AdminPanel";
 import { AuthScreen } from "./components/AuthScreen";
 import { InviteAcceptView } from "./components/InviteAcceptView";
 import { KanbanBoard } from "./components/KanbanBoard";
@@ -32,6 +34,10 @@ function getInviteTokenFromPath(): string | null {
   return match ? match[1] : null;
 }
 
+function isAdminPath(): boolean {
+  return window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/");
+}
+
 export default function App() {
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -44,6 +50,8 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [user, setUser] = useState<PublicUser | null>(null);
   const [inviteToken, setInviteToken] = useState<string | null>(() => getInviteTokenFromPath());
+  const [adminRoute, setAdminRoute] = useState<boolean>(() => isAdminPath());
+  const [systemConfig, setSystemConfig] = useState<SystemConfigDTO | null>(null);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string | null>(null);
@@ -88,6 +96,7 @@ export default function App() {
   useEffect(() => {
     const onPopState = () => {
       setInviteToken(getInviteTokenFromPath());
+      setAdminRoute(isAdminPath());
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -120,12 +129,12 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    api.auth
-      .me()
-      .then(async ({ user: current }) => {
+    Promise.all([api.auth.me(), api.system.status().catch(() => ({ systemConfig: null }))])
+      .then(async ([authRes, sysRes]) => {
         if (!active) return;
-        setUser(current);
-        if (current && !inviteToken) {
+        if (sysRes.systemConfig) setSystemConfig(sysRes.systemConfig);
+        setUser(authRes.user);
+        if (authRes.user && !inviteToken && !adminRoute) {
           await loadWorkspaces();
         }
       })
@@ -136,7 +145,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [inviteToken, loadWorkspaces]);
+  }, [inviteToken, adminRoute, loadWorkspaces]);
 
   const loadBoard = useCallback(async (boardId: string) => {
     setLoadingBoard(true);
@@ -163,7 +172,7 @@ export default function App() {
   }, [notify]);
 
   useEffect(() => {
-    if (!user || inviteToken) return;
+    if (!user || inviteToken || adminRoute) return;
     if (activeTab === "board" && activeBoardId) {
       loadBoard(activeBoardId);
     } else if (activeWorkspaceId) {
@@ -253,7 +262,8 @@ export default function App() {
   );
 
   const { presenceMembers } = useRealtimeBoard({
-    boardId: user && !inviteToken && activeTab === "board" ? activeBoardId : null,
+    boardId:
+      user && !inviteToken && !adminRoute && activeTab === "board" ? activeBoardId : null,
     onEvent: handleRealtimeEvent,
     onReconnectSync: () => {
       if (activeBoardId) loadBoard(activeBoardId);
@@ -268,6 +278,17 @@ export default function App() {
   function clearInviteRoute() {
     setInviteToken(null);
     window.history.pushState({}, "", "/");
+  }
+
+  function navigateToAdmin() {
+    setAdminRoute(true);
+    window.history.pushState({}, "", "/admin");
+  }
+
+  function exitAdminRoute() {
+    setAdminRoute(false);
+    window.history.pushState({}, "", "/");
+    void loadWorkspaces();
   }
 
   if (booting) {
@@ -286,14 +307,24 @@ export default function App() {
   if (!user) {
     return (
       <AuthScreen
+        systemConfig={systemConfig}
         pendingInviteMessage={
           inviteToken ? "Sign in or register to accept your workspace invitation." : null
         }
         onAuthenticated={async (loggedInUser) => {
           setUser(loggedInUser);
-          if (!inviteToken) {
-            await loadWorkspaces();
+          if (inviteToken) {
+            return;
           }
+          if (loggedInUser.platformRole === "SUPER_ADMIN") {
+            navigateToAdmin();
+            return;
+          }
+          if (adminRoute) {
+            setAdminRoute(false);
+            window.history.replaceState({}, "", "/");
+          }
+          await loadWorkspaces();
         }}
       />
     );
@@ -318,8 +349,87 @@ export default function App() {
     );
   }
 
+  if (adminRoute) {
+    if (user.platformRole !== "SUPER_ADMIN") {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6 dark:bg-slate-950">
+          <div className="w-full max-w-md space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-950/60 dark:text-red-400">
+              <ShieldAlert className="h-5 w-5" />
+            </div>
+            <h1 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+              403 — Super Admin Access Restricted
+            </h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400">
+              Your account ({user.email}) holds role{" "}
+              <span className="font-mono font-medium">{user.platformRole}</span>. The /admin
+              control panel is strictly restricted to SUPER_ADMIN accounts.
+            </p>
+            <button
+              type="button"
+              onClick={exitAdminRoute}
+              className="w-full rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900"
+            >
+              Return to Workspace
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        {systemConfig?.maintenanceMode && (
+          <div className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/70 dark:text-amber-200">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="h-3.5 w-3.5" />
+              <span>Maintenance Mode is currently ACTIVE across the platform.</span>
+            </span>
+          </div>
+        )}
+        <AdminPanel
+          currentUser={user}
+          darkMode={darkMode}
+          onToggleTheme={() => setDarkMode((d) => !d)}
+          onExitAdmin={exitAdminRoute}
+          onSystemConfigChanged={(cfg) => setSystemConfig(cfg)}
+          onNotify={notify}
+          onLogout={async () => {
+            await api.auth.logout();
+            setUser(null);
+            setAdminRoute(false);
+            window.history.pushState({}, "", "/");
+          }}
+        />
+        {toast && (
+          <div
+            role="status"
+            className={`fixed right-5 bottom-5 z-50 rounded-lg border px-4 py-2.5 text-xs font-medium shadow-lg ${
+              toast.type === "error"
+                ? "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-200"
+                : "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-200"
+            }`}
+          >
+            {toast.message}
+          </div>
+        )}
+      </>
+    );
+  }
+
   return (
-    <div className="flex h-screen overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="flex h-screen flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {systemConfig?.maintenanceMode && (
+        <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/70 dark:text-amber-200">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            <span>
+              System Maintenance Mode is active. Workspaces are temporarily read-only.
+            </span>
+          </span>
+        </div>
+      )}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       <Sidebar
         openMobile={sidebarMobileOpen}
         onCloseMobile={() => setSidebarMobileOpen(false)}
@@ -340,6 +450,7 @@ export default function App() {
         onSelectTab={(tab) => setActiveTab(tab)}
         onOpenNewWorkspace={() => setNewWorkspaceOpen(true)}
         onOpenNewBoard={() => setNewBoardOpen(true)}
+        onOpenAdmin={navigateToAdmin}
         onLogout={async () => {
           await api.auth.logout();
           setUser(null);
@@ -508,6 +619,7 @@ export default function App() {
             />
           )}
         </div>
+      </div>
       </div>
 
       {/* Global Toast */}

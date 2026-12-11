@@ -303,109 +303,151 @@ async function persistLocalSnapshot(snapshot: DbSnapshot): Promise<void> {
   await writeQueue;
 }
 
-function getConfiguredAdminCredentials() {
-  return {
-    email: (process.env.ADMIN_EMAIL || "admin@korynx.app").trim().toLowerCase(),
-    password: process.env.ADMIN_PASSWORD || "admin",
-  };
+const DEFAULT_ADMIN_EMAIL = "admin@korynx.app";
+const DEFAULT_ADMIN_PASSWORD = "admin";
+const DEFAULT_SUPER_ADMIN_EMAIL = "sam@korynx.app";
+const DEFAULT_SUPER_ADMIN_PASSWORD = "sam";
+
+function getCustomAdminConfig() {
+  const email = (process.env.ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = (process.env.ADMIN_PASSWORD || "").trim();
+  return email && password ? { email, password } : null;
 }
 
-function getConfiguredSuperAdminCredentials() {
-  return {
-    email: (process.env.SUPER_ADMIN_EMAIL || process.env.DEMO_USER_EMAIL || "sam@korynx.app")
-      .trim()
-      .toLowerCase(),
-    password: process.env.SUPER_ADMIN_PASSWORD || "sam",
-  };
+function getCustomSuperAdminConfig() {
+  const email = (process.env.SUPER_ADMIN_EMAIL || "").trim().toLowerCase();
+  const password = (process.env.SUPER_ADMIN_PASSWORD || "").trim();
+  return email && password ? { email, password } : null;
 }
 
-export async function seedSuperAdminAccount(): Promise<UserRecord> {
-  const { email: superEmail, password: superPassword } = getConfiguredSuperAdminCredentials();
-  const existing =
-    (await store.findUserByEmail(superEmail)) ||
-    (superEmail !== "superadmin@korynx.app"
-      ? await store.findUserByEmail("superadmin@korynx.app")
-      : null);
-
-  if (existing) {
-    const needsUpgrade =
-      existing.email !== superEmail ||
-      existing.isDemo ||
-      existing.platformRole !== "SUPER_ADMIN" ||
-      existing.name !== "Sam" ||
-      Boolean(process.env.SUPER_ADMIN_PASSWORD);
-
-    if (needsUpgrade) {
-      const updated = await store.syncSeededUser(existing.id, {
-        name: "Sam",
-        email: superEmail,
-        passwordHash: await bcrypt.hash(superPassword, 10),
-        isDemo: false,
-        platformRole: "SUPER_ADMIN",
-        status: "ACTIVE",
-      });
-      if (updated) return updated;
-    }
-    return normalizeUser(existing);
-  }
-
-  const now = new Date().toISOString();
-  const superAdmin = await store.createUser({
-    id: newId(),
-    name: "Sam",
-    email: superEmail,
-    image: null,
-    passwordHash: await bcrypt.hash(superPassword, 10),
-    isDemo: false,
-    platformRole: "SUPER_ADMIN",
-    status: "ACTIVE",
-    lastActiveAt: now,
-    createdAt: now,
-  });
-
-  // Attach Super Admin to existing workspaces if any exist
+async function attachUserToAllWorkspaces(userId: string, now: string) {
   const allWorkspaces = await store.listAllWorkspacesRaw();
   for (const ws of allWorkspaces) {
-    const member = await store.findMember(superAdmin.id, ws.id);
+    const member = await store.findMember(userId, ws.id);
     if (!member) {
       await store.createMember({
         id: newId(),
         role: "ADMIN",
-        userId: superAdmin.id,
+        userId,
         workspaceId: ws.id,
         joinedAt: now,
       });
     }
   }
+}
 
-  return superAdmin;
+async function ensureSeededAccount(opts: {
+  email: string;
+  password: string;
+  name: string;
+  platformRole: PlatformRole;
+}): Promise<UserRecord> {
+  const now = new Date().toISOString();
+  const existing = await store.findUserByEmail(opts.email);
+  if (existing) {
+    const passwordMatches = existing.passwordHash
+      ? await bcrypt.compare(opts.password, existing.passwordHash)
+      : false;
+    if (
+      existing.name !== opts.name ||
+      existing.platformRole !== opts.platformRole ||
+      existing.isDemo ||
+      existing.status !== "ACTIVE" ||
+      !passwordMatches
+    ) {
+      const updated = await store.syncSeededUser(existing.id, {
+        name: opts.name,
+        email: opts.email,
+        passwordHash: await bcrypt.hash(opts.password, 10),
+        isDemo: false,
+        platformRole: opts.platformRole,
+        status: "ACTIVE",
+      });
+      await attachUserToAllWorkspaces(existing.id, now);
+      if (updated) return updated;
+    }
+    await attachUserToAllWorkspaces(existing.id, now);
+    return normalizeUser(existing);
+  }
+
+  const created = await store.createUser({
+    id: newId(),
+    name: opts.name,
+    email: opts.email,
+    image: null,
+    passwordHash: await bcrypt.hash(opts.password, 10),
+    isDemo: false,
+    platformRole: opts.platformRole,
+    status: "ACTIVE",
+    lastActiveAt: now,
+    createdAt: now,
+  });
+  await attachUserToAllWorkspaces(created.id, now);
+  return created;
+}
+
+export async function seedSuperAdminAccount(): Promise<UserRecord> {
+  const customSuper = getCustomSuperAdminConfig();
+  const defaultPass =
+    customSuper && customSuper.email === DEFAULT_SUPER_ADMIN_EMAIL
+      ? customSuper.password
+      : DEFAULT_SUPER_ADMIN_PASSWORD;
+
+  const primarySuper = await ensureSeededAccount({
+    email: DEFAULT_SUPER_ADMIN_EMAIL,
+    password: defaultPass,
+    name: "Sam",
+    platformRole: "SUPER_ADMIN",
+  });
+
+  if (customSuper && customSuper.email !== DEFAULT_SUPER_ADMIN_EMAIL) {
+    await ensureSeededAccount({
+      email: customSuper.email,
+      password: customSuper.password,
+      name: "Platform Super Admin",
+      platformRole: "SUPER_ADMIN",
+    });
+  }
+
+  return primarySuper;
 }
 
 export async function seedDemoAccount(): Promise<UserRecord> {
-  const { email: adminEmail, password: adminPassword } = getConfiguredAdminCredentials();
-  const existing = await store.findUserByEmail(adminEmail);
-  if (existing) {
-    if (existing.isDemo || existing.platformRole !== "ADMIN" || process.env.ADMIN_PASSWORD) {
-      await store.syncSeededUser(existing.id, {
-        name: "Admin",
-        isDemo: false,
+  const customAdmin = getCustomAdminConfig();
+  const defaultAdminPass =
+    customAdmin && customAdmin.email === DEFAULT_ADMIN_EMAIL
+      ? customAdmin.password
+      : DEFAULT_ADMIN_PASSWORD;
+
+  const existingDefaultAdmin = await store.findUserByEmail(DEFAULT_ADMIN_EMAIL);
+  const existingWorkspaces = await store.listAllWorkspacesRaw();
+
+  if (existingDefaultAdmin || existingWorkspaces.length > 0) {
+    const adminUser = await ensureSeededAccount({
+      email: DEFAULT_ADMIN_EMAIL,
+      password: defaultAdminPass,
+      name: "Admin",
+      platformRole: "ADMIN",
+    });
+    if (customAdmin && customAdmin.email !== DEFAULT_ADMIN_EMAIL) {
+      await ensureSeededAccount({
+        email: customAdmin.email,
+        password: customAdmin.password,
+        name: "Workspace Admin",
         platformRole: "ADMIN",
-        ...(process.env.ADMIN_PASSWORD
-          ? { passwordHash: await bcrypt.hash(adminPassword, 10) }
-          : {}),
       });
     }
     await seedSuperAdminAccount();
-    return normalizeUser(existing);
+    return adminUser;
   }
 
   const now = new Date().toISOString();
   const demoUser = await store.createUser({
     id: newId(),
     name: "Admin",
-    email: adminEmail,
+    email: DEFAULT_ADMIN_EMAIL,
     image: null,
-    passwordHash: await bcrypt.hash(adminPassword, 10),
+    passwordHash: await bcrypt.hash(defaultAdminPass, 10),
     isDemo: false,
     platformRole: "ADMIN",
     status: "ACTIVE",
@@ -732,6 +774,15 @@ export async function seedDemoAccount(): Promise<UserRecord> {
     createdAt: new Date(Date.now() - 3600000).toISOString(),
   });
 
+  if (customAdmin && customAdmin.email !== DEFAULT_ADMIN_EMAIL) {
+    await ensureSeededAccount({
+      email: customAdmin.email,
+      password: customAdmin.password,
+      name: "Workspace Admin",
+      platformRole: "ADMIN",
+    });
+  }
+
   await seedSuperAdminAccount();
   return demoUser;
 }
@@ -771,21 +822,22 @@ export const store = {
     const byEmail = await store.findUserByEmail(clean);
     if (byEmail) return byEmail;
 
-    const { email: adminEmail } = getConfiguredAdminCredentials();
-    const { email: superEmail } = getConfiguredSuperAdminCredentials();
-
-    const matchesIdentifier = (u: UserRecord) =>
-      u.name.toLowerCase() === clean ||
-      (clean === "admin" && u.email === adminEmail) ||
-      ((clean === "sam" || clean === "superadmin") && u.email === superEmail);
+    if (clean === "admin") {
+      const defaultAdmin = await store.findUserByEmail(DEFAULT_ADMIN_EMAIL);
+      if (defaultAdmin) return defaultAdmin;
+    }
+    if (clean === "sam" || clean === "superadmin") {
+      const defaultSuper = await store.findUserByEmail(DEFAULT_SUPER_ADMIN_EMAIL);
+      if (defaultSuper) return defaultSuper;
+    }
 
     const c = await col<UserRecord>("users");
     if (c) {
       const all = (await c.find({}).toArray()).map((d) => normalizeUser(stripMongoId(d)!));
-      return all.find(matchesIdentifier) ?? null;
+      return all.find((u) => u.name.toLowerCase() === clean) ?? null;
     }
     const db = await loadLocalSnapshot();
-    const found = db.users.find(matchesIdentifier);
+    const found = db.users.find((u) => u.name.toLowerCase() === clean);
     return found ? normalizeUser(found) : null;
   },
 

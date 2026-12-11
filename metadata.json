@@ -1,0 +1,6 @@
+{
+  "name": "KORYNX",
+  "description": "Real-Time Collaborative Workspace and Kanban Project Management SaaS with role-based access control, optimistic drag-and-drop, and live user presence.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
